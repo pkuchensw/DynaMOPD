@@ -114,6 +114,10 @@ def fit(config: dict, *, output, data_path=None, state_dir=None, simulate=False,
                                    truncated=sum(r.finish == "length" for r in rows))
                     if not simulate:
                         metrics["loss_per_token"] = controller.round_loss_sum / summary["tokens"]
+                        if controller.round_max_logp_error is not None:
+                            metrics["max_logp_error"] = controller.round_max_logp_error
+                        if controller.round_logp_error_histogram is not None:
+                            metrics["logp_error_histogram"] = controller.round_logp_error_histogram
                         if "grad_norm" in summary:
                             metrics["grad_norm"] = summary["grad_norm"]
                     log.record(summary["published"], metrics)

@@ -14,7 +14,7 @@ import requests
 
 from .score_cache import trim_score_cache
 from ..trainer.data import validate_sampled_ids
-from ..workers.model import fixed_qwen2_theta
+from ..workers.model import fixed_qwen2_theta, require_sglang_context, sglang_context_length
 
 
 def sglang_args(cfg, width, name, model, initial_version):
@@ -23,7 +23,7 @@ def sglang_args(cfg, width, name, model, initial_version):
     args = ["--model-path", model, "--tp-size", str(width), "--dtype", "bfloat16",
             "--weight-version", initial_version, "--attention-backend", "triton", "--enable-deterministic-inference",
             "--disable-piecewise-cuda-graph", "--disable-custom-all-reduce", "--skip-server-warmup",
-            "--context-length", str(cfg["max_prompt"]+cfg["max_new_tokens"]+1),
+            "--context-length", str(sglang_context_length(cfg)),
             "--max-total-tokens", str(cfg["engine_kv_tokens"]), "--mem-fraction-static",
             str(cfg.get("mem_fraction_static", .36)), "--max-running-requests", str(max_requests),
             "--log-level", "warning"]
@@ -78,6 +78,7 @@ class Server:
             info = self.session.get(self.url+"/server_info", timeout=15)
             info.raise_for_status()
             self.capacity = int(info.json()["max_total_num_tokens"])
+            require_sglang_context(cfg, self.capacity, f"SGLang {name} KV pool on {physical}")
             # Compile both the scoring and decode paths outside the measured round.
             if cfg.get("check_alignment", True):
                 from .checks import check_server

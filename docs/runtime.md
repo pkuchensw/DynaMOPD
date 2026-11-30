@@ -4,11 +4,14 @@ All three entry points (`dynamopd`, `python -m DynaMOPD.run` and `launch.sh`) ca
 
 ## Run and resume the default job
 
-The default configuration uses four adjacent pairs of GPUs. Each pair hosts one SGLang TP2 student engine and can become a two-rank FSDP2 training group. Install the `gpu` extra and place `Qwen2.5-7B-Instruct`, `Qwen2.5-Math-7B` and `Qwen2.5-7B` under `models/` or `DYNAMOPD_MODEL_ROOT`. A job can also use absolute checkpoint paths. On a cluster, all workers must be able to read the configured paths. Allocate storage for the staged model weights, inference exports and distributed training checkpoints. [Configuration](../configs/sglang-fsdp2-h20.json)
+The TP2 template uses four pairs of GPUs. Each pair hosts a SGLang TP2 student engine and can become a two-rank FSDP2 training group. Install the `gpu` extra and provide compatible local checkpoint directories. Specify a student with `--student PATH` and repeat `--teacher ROUTE=PATH` for each teacher route, or fill in `student` and `teachers` in your job configuration. The CLI adds or overrides the supplied routes. Every route in a hardware job needs a checkpoint path. Relative checkpoint paths can be resolved under `DYNAMOPD_MODEL_ROOT` or the configured `model_root`. On a cluster, all workers need access to the selected paths. Allocate storage for staged weights, inference exports, and distributed training checkpoints. [TP2 template](../configs/sglang-fsdp2-h20.json)
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash ./launch.sh \
   --config configs/sglang-fsdp2-h20.json --data data/native-smoke.jsonl \
+  --student /path/to/student \
+  --teacher math=/path/to/math-teacher \
+  --teacher general=/path/to/general-teacher \
   --out runs/my-first-run --state-dir states/my-first-run
 python -m DynaMOPD.tools.audit runs/my-first-run
 ```
@@ -17,10 +20,14 @@ The launcher uses the current `python` by default. It also accepts `PYTHON`, `FA
 
 For each round the trainer takes the next `batch_size` records in order, cycling through the dataset as needed. A record can carry `teacher` or `teacher_routing_key`, or the configuration can map a dataset field through `route_field` and `routes`. With the default `train_on_length=true` for K1, both natural EOS and length-limited answers contribute their actual response tokens. Setting it to `false` limits training to answers that finish naturally. [Input handling](../trainer/data.py) · [Objectives and routing](../algorithms/base.py)
 
-The default job saves a resumable checkpoint at the end of round two. Continue for one more round with the same state directory and a fresh log directory.
+The two-round example saves a resumable checkpoint at the end of round two. Use the same model paths, data, and state directory and a fresh output directory to continue for another round.
 
 ```bash
-bash ./launch.sh --resume-version 2 --rounds 1 \
+bash ./launch.sh --config configs/sglang-fsdp2-h20.json --data data/native-smoke.jsonl \
+  --student /path/to/student \
+  --teacher math=/path/to/math-teacher \
+  --teacher general=/path/to/general-teacher \
+  --resume-version 2 --rounds 1 \
   --out runs/my-continuation --state-dir states/my-first-run
 ```
 
@@ -46,7 +53,7 @@ flowchart LR
 
 **Scheduling and migration.** The scheduler weighs the scoring and training queues, the observed service rates, the cost of changing roles and the final reduction. It retains a service group while generation or scoring still needs it. To move a request, the controller reserves both groups at chunk boundaries. The destination checks capacity and accepts the committed prefix, seed and absolute sampling position before the source gives up ownership. It can rebuild the KV cache on handoff or, when configured, on its next decode. Each decode receipt carries the student version. [Policy](../scheduler/policy.py) · [Cost search](../scheduler/search.py) · [Migration measurements](simulator-cost-search.md)
 
-**Synchronous optimization.** For `on_policy_k1`, the FSDP2 worker recomputes the old sampled log probabilities with gradients disabled. It then runs the student forward with gradients and forms a detached advantage from the teacher and current student log probabilities. The loss applies PPO ratio clipping and dual clipping. Ranks accumulate sums over eligible response tokens. Ranks with no local examples still enter the collectives. At the end of the round matching ranks sum their FP32 gradient shards across groups. The optimizer owner divides once by the global token count, clips once and takes one AdamW step. Every replica receives the updated master parameters. [Token losses](../algorithms/token_losses.py) · [FSDP2 worker](../backends/fsdp2.py) · [Cross-group reduction](../backends/replica_sync.py)
+**Synchronous optimization.** The built-in `on_policy_k1` uses one student forward pass per microbatch. The round's student weights are frozen during gradient accumulation. At these weights the old-to-current PPO ratio equals one, so the loss keeps the clipped objective's value and gradient at that point. Ranks accumulate sums over eligible response tokens. Ranks with no local examples still enter the collectives. At the end of the round matching ranks sum their FP32 gradient shards across groups. The optimizer owner divides once by the global token count, clips once and takes one AdamW step. Every replica receives the updated master parameters. [Sampled objectives](../algorithms/sampled.py) · [FSDP2 worker](../backends/fsdp2.py) · [Cross-group reduction](../backends/replica_sync.py)
 
 **Publication.** With `weight_sync=tensor`, the workers warm up the publication communication groups, assemble BF16 parameters in buckets, and deliver them to the local SGLang processes using CUDA IPC. The default bucket target is 2,048 MiB, with a larger parameter occupying a bucket of its own. The last bucket flushes the cache and sets the version. On multiple nodes, replicas can assemble trainable weights from synchronized local master shards. The authoritative replica distributes buckets containing frozen parameters or buffers. `rollout_lane_payload_bytes` counts publication traffic separately from gradient and master-parameter synchronization. Use `weight_sync=disk` for disk publication. [Weight publication](../backends/weight_sync.py)
 
@@ -59,7 +66,9 @@ flowchart LR
 | `max_train_groups` | Caps simultaneous training groups. For replicated training the default is `min(groups, max(1, batch_size // (2 * microbatch)))`. A busy round can use fewer. `replica_bucket_mib` defaults to 64 MiB per rank for cross-group FP32 traffic. |
 | `trainer_residency` | `auto` keeps training state on the GPU when the group's lowest free-memory reading covers measured engine wakeup, publication scratch and the safety margin. An unmeasured engine or insufficient headroom triggers CPU offload. `cpu` always offloads when releasing the group. |
 
-The DAPO recipes use `trainer_attention=flash_attention_2`. The packed path requires variable-length FlashAttention. For Qwen2 it also requests output logits only at response positions. `rank_samples` and `rank_input_tokens` expose the allocation, `reduce_grads` records each group's gradient contribution, and `replica_sync_s` measures master-parameter synchronization. The handoff reports `trainer_state_device` and `reused_trainer_state`. [Batch allocation](../scheduler/batching.py) · [FSDP2 training](../backends/fsdp2.py) · [Inference replicas](../backends/inference_replicas.py)
+The TP1 templates use `trainer_attention=flash_attention_2`. The packed path requires variable-length FlashAttention and a model that accepts the packed sequence and selected-logit arguments. `rank_samples` and `rank_input_tokens` expose the allocation, `reduce_grads` records each group's gradient contribution, and `replica_sync_s` measures master-parameter synchronization. The handoff reports `trainer_state_device` and `reused_trainer_state`. [Batch allocation](../scheduler/batching.py) · [FSDP2 training](../backends/fsdp2.py) · [Inference replicas](../backends/inference_replicas.py)
+
+The native backend requires `max_prompt + max_new_tokens + 7` context slots to accommodate the pinned SGLang version's request limits. It checks the student and each teacher checkpoint before allocation, then checks the inference engine's actual KV pool at startup or when it leases a teacher. Dynamic RoPE only changes the rotary base `theta` within the model's supported context. When local checkpoint metadata describes supported attention geometry, DynaMOPD derives logical and per-rank BF16 KV bytes per token, accounting for KV heads replicated across ranks. Otherwise it uses the configured `kv_bytes_per_token` estimate. [Model and KV checks](../workers/model.py) · [Checkpoint preflight](../trainer/data.py)
 
 ### Teacher loading and rotary embeddings
 
@@ -69,7 +78,7 @@ The optional `qwen2_dynamic_rope` switch supports compatible Qwen2 configuration
 
 `preflight_heterogeneous_teachers=true` loads, checks and releases teachers before round one, warming the node's file and kernel caches. The single-engine layout checks all routes that need a separate teacher. The replica layout selects routes using `warm_teachers` and `teachers_per_group`. With preflight disabled these checks happen on first use. Use `teacher_rank_timings`, `teacher_rank_load_s`, `teacher_rank_release_s` and the reported process IDs to distinguish import, scheduler startup and exit time. The simulator accepts per-route costs in `sim_teacher_activation_s`. [Teacher lifecycle](../backends/teacher_pool.py)
 
-The 14B recipe enables `teacher_rank_images`. On first load a dense BF16 Qwen2 teacher writes its TP shards under `state_dir/teacher_rank_images/`. Later leases use SGLang's `sharded_state` format with the original configuration and tokenizer. On first use each group compares fixed-prefix log probabilities with the Hugging Face reference. An image is keyed by source, TP width, device type and engine versions, and requires roughly another copy of the teacher's weights on disk. The trace separates `image_build_s` from `teacher_rank_load_s` and `teacher_alignment_s`. [14B recipe](../configs/sglang-tp1-fsdp2-14b-h20.json) · [Teacher images](../backends/teacher_image.py)
+The teacher-rank-image template enables `teacher_rank_images`. On first load a supported dense BF16 Qwen2 teacher writes its TP shards under `state_dir/teacher_rank_images/`. Later leases use SGLang's `sharded_state` format with the original configuration and tokenizer. On first use each group compares fixed-prefix log probabilities with the Hugging Face reference. An image is keyed by source, TP width, device type and engine versions, and requires roughly another copy of the teacher's weights on disk. The trace separates `image_build_s` from `teacher_rank_load_s` and `teacher_alignment_s`. [Teacher-rank-image template](../configs/sglang-tp1-fsdp2-14b-h20.json) · [Teacher images](../backends/teacher_image.py)
 
 ## Simulation and elastic tensor parallelism
 
@@ -85,7 +94,7 @@ Pass the resulting cost file as `--config` to simulate measured hardware. When v
 
 The `elastic_tp` policy can borrow a second group on the same node to finish the final request. The scheduler compares the remaining decode savings with wakeup, prefix reconstruction, returning the group and delaying other work. The target recovers the prefix using the same student version, sampling seed and token position. It verifies the last sampled token's log probability. A training group can lend its GPUs between microbatches while retaining accumulated gradients. [Tail scheduling](../scheduler/tail_tp.py) · [SGLang handoff](../backends/elastic_rollout.py)
 
-On the eight-GPU DAPO recipe, add `--policy elastic_tp --rollout-tp-profile configs/h20-rollout-tp1-tp4.json` to enable standby engines. The workers create and validate the wider engines before training, then release their device memory until needed. `overlap_wide_startup` lets FSDP processes prepare before CUDA initialization. `parallel_wide_publication` sends each bucket to the narrow and wide engines concurrently and waits for both acknowledgments. `wide_mesh_ready`, `wide_publish_s` and `wide_publish_exposed_s` distinguish setup, publication and its exposed cost. For a 16,384-token response limit with 2,048 prompt tokens, set the two-rank group budget to at least 36,862 training inputs (for example, 36,864) and size the KV cache for that workload. [Native startup](../backends/native.py) · [Standby engine profile](../configs/h20-rollout-tp1-tp4.json)
+On the eight-GPU TP1 template, add `--policy elastic_tp --rollout-tp-profile configs/h20-rollout-tp1-tp4.json` to enable standby engines. The workers create and validate the wider engines before training, then release their device memory until needed. `overlap_wide_startup` lets FSDP processes prepare before CUDA initialization. `parallel_wide_publication` sends each bucket to the narrow and wide engines concurrently and waits for both acknowledgments. `wide_mesh_ready`, `wide_publish_s` and `wide_publish_exposed_s` distinguish setup, publication and its exposed cost. For a 16,384-token response limit with 2,048 prompt tokens, set the two-rank group budget to at least 36,862 training inputs (for example, 36,864) and size the KV cache for that workload. [Native startup](../backends/native.py) · [Standby engine profile](../configs/h20-rollout-tp1-tp4.json)
 
 ```bash
 profile=configs/sim-tail-tp2-tp4.json
@@ -101,6 +110,8 @@ Inspect `tp_expand`, `decode` with a `peer`, and `tp_shrink` in the trace. `pred
 
 The driver writes `driver.log`, `events.jsonl` and `metrics.jsonl`. Round metrics include generated and eligible training tokens, elapsed time and effective tokens per second. Hardware runs also report normalized loss and gradient norm. A round spans dispatch through the publication barrier, including checkpoint writes. The hardware executor timestamps each call before dispatch and after the reply, so operation times include RPC and synchronization. Simulated durations use the virtual clock.
 
+Hardware training reports `max_logp_error`, the maximum absolute difference between the trainer and rollout log probabilities for the generated tokens that contributed to the update. Set `"logp_error_histogram": true` in the job configuration to also record eight per-round counts in `metrics.jsonl` under `logp_error_histogram`. The bins have inclusive upper bounds of `0.001`, `0.003`, `0.01`, `0.03`, `0.1`, `0.3`, and `1.0`, followed by an overflow bin. The counts sum to the effective training token count. Use the bin counts to report the distribution across runs or bound percentiles to intervals. [Histogram bins](../algorithms/logp_error.py)
+
 ```bash
 python -m DynaMOPD.tools.timeline runs/first-four --serve --port 8765
 python -m DynaMOPD.tools.timeline runs/first-four
@@ -110,7 +121,9 @@ The first command serves the live timeline on localhost. The second rebuilds the
 
 ```bash
 python -m pip install -e '.[wandb,swanlab]'
-bash examples/minimal.sh --track wandb swanlab --tracking-mode offline \
+bash examples/minimal.sh --student /path/to/student \
+  --teacher math=/path/to/math-teacher --teacher general=/path/to/general-teacher \
+  --track wandb swanlab --tracking-mode offline \
   --tracking-project dynamopd --run-name four-gpu
 ```
 

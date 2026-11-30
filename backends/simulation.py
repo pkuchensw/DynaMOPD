@@ -84,7 +84,7 @@ class Simulator:
         if not cfg.get("preload_teacher_imports", True):
             self.teacher_prepare_s = 0.
         self.prepared = [set(warm_teacher_routes(cfg, i)) for i in range(cfg["groups"])]
-        aliases = {name for name, path in cfg["teachers"].items() if path == cfg.get("student")
+        aliases = {name for name, path in cfg["teachers"].items() if path and path == cfg.get("student")
                    and cfg.get("share_student_teacher_engine", True)}
         self.signatures = engine_classes(cfg)
         self.switch_states = [SwitchState(cfg, self.signatures) for _ in self.roles]

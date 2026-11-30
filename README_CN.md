@@ -43,19 +43,18 @@ flowchart LR
 
 ## GPU 快速开始
 
-最小的随包训练配置需要四张可见 GPU，包含八条示例提示、两个教师和两轮训练。运行环境需要 Linux、CUDA 和兼容的 GPU 依赖；`models/` 或 `DYNAMOPD_MODEL_ROOT` 中须有 `Qwen2.5-0.5B-Instruct`、`Qwen2.5-0.5B`、`Qwen2.5-Math-1.5B-Instruct`。[配置](configs/minimal-4gpu.json) · [示例数据](data/native-smoke.jsonl) · [依赖声明](pyproject.toml)
+四卡模板使用八条示例提示、两条教师路由，运行两轮训练。请在 Linux CUDA 环境中安装 GPU 依赖，并提供学生及 `math`、`general` 两条教师路由的本地检查点。学生和对应教师需使用兼容的 token ID，上下文窗口也应满足提示和回答的长度限制。[配置](configs/minimal-4gpu.json) · [示例数据](data/native-smoke.jsonl) · [依赖声明](pyproject.toml)
 
 ```bash
 python -m pip install -e '.[gpu]'
-export DYNAMOPD_MODEL_ROOT="${DYNAMOPD_MODEL_ROOT:-$PWD/models}"
-for model in Qwen2.5-0.5B-Instruct Qwen2.5-0.5B Qwen2.5-Math-1.5B-Instruct; do
-  hf download "Qwen/$model" --local-dir "$DYNAMOPD_MODEL_ROOT/$model"
-done
-RUN_DIR=runs/first-four bash examples/minimal.sh
+RUN_DIR=runs/first-four bash examples/minimal.sh \
+  --student /path/to/student \
+  --teacher math=/path/to/math-teacher \
+  --teacher general=/path/to/general-teacher
 python -m DynaMOPD.tools.audit runs/first-four
 ```
 
-已有检查点时可跳过下载循环。`examples/minimal.sh` 还接受其他 CLI 参数。成功运行两轮后，输出目录下会有 `metrics.jsonl`、`events.jsonl` 和 `gpu-timeline.html`；事件中的 `rollout_barrier` 表示新版本学生权重已发布到所有生成引擎。使用其他配置前，应按提示和回答的长度检查模型实际可用的上下文窗口。检查点、恢复训练、监控及评估见[训练与推理指南](docs/runtime.md)。
+`examples/minimal.sh` 还接受其他 CLI 参数。成功运行两轮后，输出目录下会有 `metrics.jsonl`、`events.jsonl` 和 `gpu-timeline.html`。`rollout_barrier` 事件表示新版本学生权重已发布到所有生成引擎。检查点、恢复训练、监控及评估见[训练与推理指南](docs/runtime.md)。
 
 ## 一轮训练如何运行
 
@@ -88,7 +87,7 @@ python -m DynaMOPD.tools.audit runs/first-four
 
 ## 验证范围
 
-本地后端已在 8×H20 上运行双教师和三教师作业。仓库尚未记录四卡示例的端到端 GPU 验证。32 卡和 64 卡 Ray 布局通过离线资源检查，尚无公开的多机吞吐测量。较大的配置应作为起点，并在目标硬件上检查模型上下文、显存预算和推理引擎行为。执行 `python tools/design_walkthrough.py` 并打开 `runs/system-design.html`，可查看带源码链接的系统图解。
+本地后端曾在 8×H20 上运行双教师和三教师作业。使用模板时，需要结合本次选择的检查点验证实际运行。32 卡和 64 卡 Ray 布局通过了离线资源检查。执行 `python tools/design_walkthrough.py` 并打开 `runs/system-design.html`，可查看带源码链接的系统图解。
 
 ## 许可与致谢
 

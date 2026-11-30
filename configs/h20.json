@@ -2,10 +2,10 @@
   "sim_policy": "cost_search",
   "engine": "hf_reference",
   "model_root": "models",
-  "student": "Qwen3-1.7B",
+  "student": null,
   "teachers": {
-    "math": "Qwen3-8B",
-    "gsm8k": "Qwen3-4B-Base"
+    "math": null,
+    "gsm8k": null
   },
   "groups": 8,
   "rounds": 2,

@@ -13,11 +13,11 @@
     "transport": "local"
   },
   "model_root": "models",
-  "student": "Qwen2.5-7B-Instruct",
+  "student": null,
   "teachers": {
-    "general": "Qwen2.5-7B",
-    "math": "Qwen2.5-Math-7B",
-    "instruction": "Qwen2.5-7B-Instruct"
+    "general": null,
+    "math": null,
+    "instruction": null
   },
   "groups": 4,
   "rounds": 6,
@@ -64,7 +64,6 @@
   "cuda_graph": true,
   "inference_tp_size": 1,
   "max_train_groups": 4,
-  "qwen2_dynamic_rope": true,
   "mem_fraction_static": 0.48,
   "phase_barriers": false,
   "rollout_sampling_mode": "request_seed",

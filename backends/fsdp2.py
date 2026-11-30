@@ -18,6 +18,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from transformers import AutoModelForCausalLM
 
 from ..algorithms import TokenBatch, build_algorithm
+from ..algorithms.logp_error import count_logp_errors, sum_logp_error_histograms
 from ..algorithms.token_losses import sampled_logprob
 from ..scheduler.batching import training_waves
 from .sharding import restore_adam_state, shard_causal_lm
@@ -190,13 +191,17 @@ class Shard:
             results.append(self.train_part(part, block))
             inputs.append(loads[self.rank])
             samples.append(len(part))
-        return dict(tokens=sum(r["tokens"] for r in results), loss_sum=sum(r["loss_sum"] for r in results),
-                    max_logp_error=max(r["max_logp_error"] for r in results),
-                    input_tokens_per_microbatch=inputs, samples_per_microbatch=samples)
+        result = dict(tokens=sum(r["tokens"] for r in results), loss_sum=sum(r["loss_sum"] for r in results),
+                      max_logp_error=max(r["max_logp_error"] for r in results),
+                      input_tokens_per_microbatch=inputs, samples_per_microbatch=samples)
+        if self.cfg.get("logp_error_histogram", False):
+            result["logp_error_histogram"] = sum_logp_error_histograms(r["logp_error_histogram"] for r in results)
+        return result
 
     def train_part(self, part, items):
         # Empty ranks enter the same collectives, with an exactly zero objective.
         batch = part or items[:1]
+        collect_errors = self.cfg.get("logp_error_histogram", False)
         old_logps = [None] * len(batch)
         if self.algorithm.recompute_old:
             with torch.no_grad():
@@ -220,12 +225,19 @@ class Shard:
                 teacher_topk = torch.tensor([[lp for _,lp in row] for row in positions], device=self.device)
                 student_at_ids = logits.gather(1, selected) - log_z[:,None]
             terms.append(self.algorithm.loss_sum(TokenBatch(student, behavior, target, x, student_at_ids, teacher_topk, old)))
-            errors.append((student.detach()-behavior).abs().max())
+            error = (student.detach() - behavior).abs()
+            errors.append(error if collect_errors else error.max())
         loss = torch.stack(terms).sum() * int(bool(part))
         loss.backward()
         n = sum(len(x["tokens"]) for x in part)
         self.tokens += n
-        return dict(tokens=n, loss_sum=loss.item(), max_logp_error=torch.stack(errors).amax().item() if part else 0.)
+        result = dict(tokens=n, loss_sum=loss.item(), max_logp_error=0.)
+        if part:
+            observed = torch.cat(errors) if collect_errors else torch.stack(errors)
+            result["max_logp_error"] = observed.amax().item()
+        if collect_errors:
+            result["logp_error_histogram"] = count_logp_errors(observed) if part else sum_logp_error_histograms(())
+        return result
 
     def commit(self, n, durable=True, save_hf=None, scheduler_state=None):
         begin = time.monotonic()

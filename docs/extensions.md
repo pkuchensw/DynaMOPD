@@ -10,6 +10,11 @@ from pathlib import Path
 from DynaMOPD.trainer import fit
 
 cfg = json.loads(Path("configs/sglang-fsdp2-h20.json").read_text())
+cfg["student"] = "/path/to/student"
+cfg["teachers"] = {
+    "math": "/path/to/math-teacher",
+    "general": "/path/to/general-teacher",
+}
 cfg["algorithm"] = "topk_cross_entropy"
 cfg["algorithm_options"] = {"k": 8}
 rounds = fit(cfg, data_path="data/native-smoke.jsonl",
@@ -24,10 +29,12 @@ Subclass `DistillationAlgorithm` and implement `token_loss(TokenBatch)`. Return 
 
 | Objective | Supervision and loss |
 |---|---|
-| `on_policy_k1` | Uses sampled token log probabilities from the current FSDP2 forward pass and the frozen teacher to compute the K1 policy loss. A separate forward pass through the frozen actor recomputes the old policy's log probabilities. The optimizer updates once per round, with normalization over all effective tokens. |
-| `sampled_reverse_kl` | Estimates the reverse KL score-function gradient using the behavior policy and teacher log probabilities of the tokens actually sampled. |
+| `on_policy_k1` | Uses the trainer's sampled-token log probabilities and frozen teacher scores. At the fixed round weights it evaluates the clipped K1 loss and gradient at a PPO ratio of one with a single forward pass. |
+| `sampled_reverse_kl` | Uses the rollout behavior and teacher log probabilities in the default score-function estimate. |
 | `sampled_forward_kl` | Weights cross-entropy at student-visited prefixes by `exp(teacher_logp - behavior_logp)`. Set `max_importance_weight` to cap the weights. Capping changes the estimator. |
 | `topk_cross_entropy` | SGLang returns the teacher's top K token IDs and log probabilities at each prefix position. FSDP2 looks up those IDs under the student's full softmax and computes cross-entropy using the renormalized teacher top K. |
+
+For `on_policy_k1` or `sampled_reverse_kl`, set `algorithm_options.rollout_is_cap` to a positive number to enable truncated importance sampling for each generated token. It multiplies the token's contribution by the detached weight `min(exp(student_logp - behavior_logp), rollout_is_cap)`. The corrected reverse-KL objective also uses the trainer's student log probability in the detached advantage. The correction applies only to the sampled token conditional on its observed prefix. Clipping changes the estimator. [Sampled objectives](../algorithms/sampled.py) · [Log-probability diagnostics](runtime.md#monitoring-and-evaluation)
 
 For example, an external package can assign a different weight to each teacher.
 
@@ -85,11 +92,15 @@ PY=${PYTHON:-python}
 "$PY" -m ray.scripts.scripts start --address="$HEAD_IP:6379" --node-ip-address="$THIS_IP" --num-gpus=8
 ```
 
-Submit once on the head node from the repository root, using the `size`, `base`, and `cluster` values above. This example uses the eight-GPU recipe's K1 objective, global batch size of 512, 8,192-token response limit, TP1 inference replicas, and two GPUs per FSDP group. The command allows up to the full allocation to train. The controller decides which groups participate. Use a limit of four when comparing with a job capped at four training groups.
+Submit once on the head node from the repository root, using the `size`, `base`, and `cluster` values above. Set paths for the selected student and each teacher route. This template uses K1, a global batch size of 512, an 8,192-token response limit, TP1 inference replicas, and two GPUs per FSDP group. Check those limits with each checkpoint and the target hardware. The command allows up to the full allocation to train. The controller decides which groups participate.
 
 ```bash
-job="$PWD/runs/dapo-${size}gpu"
+job="$PWD/runs/training-${size}gpu"
 bash ./launch.sh --config "$base" --cluster-config "$cluster" \
+  --student "${STUDENT_CHECKPOINT:?set STUDENT_CHECKPOINT}" \
+  --teacher general="${GENERAL_TEACHER_CHECKPOINT:?set GENERAL_TEACHER_CHECKPOINT}" \
+  --teacher math="${MATH_TEACHER_CHECKPOINT:?set MATH_TEACHER_CHECKPOINT}" \
+  --teacher instruction="${INSTRUCTION_TEACHER_CHECKPOINT:?set INSTRUCTION_TEACHER_CHECKPOINT}" \
   --data "${TRAIN_DATA:?set TRAIN_DATA to your training JSONL or Parquet}" \
   --max-train-groups "$((size / 2))" --out "$job" --state-dir "$job/state"
 ```
@@ -103,3 +114,7 @@ To pin placements, set `cluster.nodes` to the Ray node IPs and their group count
 A `score` dispatch fixes the teacher and response interval `[start, end)` for each trajectory. In-flight generation may continue extending that trajectory. The controller checks the receipt against the dispatched interval before appending scores to the trajectory log. A `decode` receipt starts at the end of the dispatched prefix. The action's step size and the sample's remaining allowance bound the number of new tokens. [Actions and trajectories](../scheduler/protocol.py) · [Receipt handling](../scheduler/controller.py)
 
 `hold` can reserve a migration while both groups are decoding. `move` waits until both groups reach a safe point and every active source request has a sampling position. The destination first confirms installation, then the source confirms release of the same request IDs. The controller updates ownership and exposes the groups' remaining memory to the next scheduling decision. [Migration between groups](../backends/executor.py) · [Group worker](../workers/group.py)
+
+## Historical comparisons
+
+The earlier KDFlow and verl adapters and their benchmark runner are available in the archived revision only. Reproducing those comparisons requires that revision's environment and workloads. [Baseline adapters](https://github.com/pkuchensw/DynaMOPD/tree/ad1eb070b9bcffb06b9f3bdf15dbda1a36c05378/tools/baselines) · [Benchmark runner](https://github.com/pkuchensw/DynaMOPD/blob/ad1eb070b9bcffb06b9f3bdf15dbda1a36c05378/tools/benchmark.py)

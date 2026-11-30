@@ -8,27 +8,29 @@ from ..algorithms import build_algorithm
 from ..cluster.topology import allocations, inference_width, node_shape
 from ..backends.registry import executor_class
 from ..scheduler.policy import build_policy
+from ..workers.model import rollout_kv_bytes
 
 
 def resolve_model_paths(cfg):
     """Resolve local checkpoint directories on the driver before dispatching work."""
     root = os.environ.get("DYNAMOPD_MODEL_ROOT") or cfg.get("model_root")
-    if root and cfg.get("student"):
+    if root:
         directory = Path(root).expanduser().resolve()
 
         def checkpoint(name):
             return str((directory / Path(name).expanduser()).resolve())
 
         cfg["model_root"] = str(directory)
-        cfg["student"] = checkpoint(cfg["student"])
-        cfg["teachers"] = {route: checkpoint(name) for route, name in cfg["teachers"].items()}
+        if cfg.get("student"):
+            cfg["student"] = checkpoint(cfg["student"])
+        cfg["teachers"] = {route: checkpoint(name) if name else name for route, name in cfg["teachers"].items()}
 
 
 def configure_sglang(cfg):
     for flag in ("teacher_rank_images", "parallel_wide_publication", "overlap_wide_startup"):
         if flag in cfg and type(cfg[flag]) is not bool:
             raise ValueError(f"{flag} must be a boolean")
-    inference_width(cfg)
+    tp_size = inference_width(cfg)
     if cfg.get("rollout_sampling_mode", "batch_invariant") not in ("batch_invariant", "request_seed"):
         raise ValueError("unsupported rollout_sampling_mode")
     legacy = any(cfg.get(k) for k in ("cache_teacher_weights", "prime_teacher_weights", "warm_teachers"))
@@ -59,13 +61,13 @@ def configure_sglang(cfg):
         raise ValueError("checkpoint_contents must include hf_model and optionally training")
     if cfg.get("hf_checkpoint_dtype", "bfloat16") not in ("bfloat16", "float32"):
         raise ValueError("hf_checkpoint_dtype must be bfloat16 or float32")
+    return tp_size
 
 
 
 def build_job(config, *, simulate, replay, resume_version):
     """Resolve defaults on a private config before persistent state or workers are created."""
     cfg = deepcopy(config)
-    resolve_model_paths(cfg)
     sizes = ("rounds", "groups", "batch_size", "quantum", "score_chunk", "microbatch", "train_budget", "decode_batch", "score_batch")
     if any(type(cfg.get(k)) is not int or cfg[k] < 1 for k in sizes):
         raise ValueError("round and batch limits must be positive")
@@ -74,6 +76,14 @@ def build_job(config, *, simulate, replay, resume_version):
         raise ValueError("each group requires a request and positive temperature")
     if not cfg["teachers"] or set(cfg["teachers"]) & {"cold", "train", "rollout", "standby"}:
         raise ValueError("configure nonempty teachers with unique non-reserved role names")
+    if not simulate:
+        if not isinstance(cfg.get("student"), str) or not cfg["student"].strip():
+            raise ValueError("set the student checkpoint with --student or config.student")
+        missing = [route for route, path in cfg["teachers"].items() if not isinstance(path, str) or not path.strip()]
+        if missing:
+            raise ValueError("set teacher checkpoints with --teacher ROUTE=CHECKPOINT or config.teachers for: "
+                             + ", ".join(missing))
+    resolve_model_paths(cfg)
     cfg.setdefault("engine", "sglang_fsdp2")
     cfg.setdefault("algorithm", "on_policy_k1")
     cfg.setdefault("train_on_length", cfg["algorithm"] == "on_policy_k1")
@@ -100,6 +110,8 @@ def build_job(config, *, simulate, replay, resume_version):
         raise ValueError("max_length_ema_alpha must be in (0, 1] or null to disable")
     if type(cfg.get("phase_barriers", False)) is not bool:
         raise ValueError("phase_barriers must be a boolean")
+    if type(cfg.get("logp_error_histogram", False)) is not bool:
+        raise ValueError("logp_error_histogram must be a boolean")
     expansion = cfg.get("rollout_tp_expansion")
     if cfg["policy"] == "elastic_tp" and not (expansion or (simulate and cfg.get("sim_tp"))):
         raise ValueError("elastic_tp requires a TP cost profile for the selected executor")
@@ -118,9 +130,17 @@ def build_job(config, *, simulate, replay, resume_version):
         if cluster.get("transport") == "ray" and not shape:
             raise ValueError("Ray TP expansion needs cluster.nodes or node_count and groups_per_node")
     if cfg["engine"] == "sglang_fsdp2":
-        configure_sglang(cfg)
+        tp_size = configure_sglang(cfg)
     elif "checkpoint_contents" in cfg and "training" not in cfg["checkpoint_contents"]:
         raise ValueError("HF-only checkpoints currently require the SGLang/FSDP2 backend")
+    else:
+        tp_size = 1
+    # A saved run can be replayed with a different TP width.
+    cfg.pop("kv_bytes_per_token_per_rank", None)
+    if cfg.get("student") and cfg["engine"] in ("sglang_fsdp2", "hf_reference"):
+        kv_bytes = rollout_kv_bytes(cfg["student"], tp_size)
+        if kv_bytes is not None:
+            cfg["kv_bytes_per_token"], cfg["kv_bytes_per_token_per_rank"] = kv_bytes
     executor = executor_class(cfg, simulate)
     replicated = (cfg["engine"] == "sglang_fsdp2" and cfg.get("weight_sync") == "tensor"
                   and (simulate or getattr(executor, "supports_trainer_replicas", False)))

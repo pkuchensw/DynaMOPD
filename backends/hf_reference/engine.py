@@ -11,6 +11,7 @@ import torch
 from transformers import AutoModelForCausalLM, DynamicCache
 
 from ...algorithms import TokenBatch, build_algorithm
+from ...algorithms.logp_error import count_logp_errors
 from ...trainer.data import validate_sampled_ids
 
 
@@ -277,6 +278,7 @@ class Worker:
 
     def train(self, p):
         items = p["items"]
+        collect_errors = self.cfg.get("logp_error_histogram", False)
         inputs = [x["prompt"] + x["tokens"][:-1] for x in items]
         old_logps = [None] * len(items)
         if self.algorithm.recompute_old:
@@ -285,7 +287,7 @@ class Worker:
                 old_logps = [self.logprobs(h[len(x["prompt"])-1:], torch.tensor(x["tokens"], device=self.device))
                              for x,h in zip(items, old_hidden, strict=True)]
         hidden, _ = forward_rows(self.model, inputs, [None] * len(inputs), self.device, cache=False)
-        terms = []
+        terms, errors = [], []
         max_error = 0.
         for x, h, old in zip(items, hidden, old_logps, strict=True):
             ids = torch.tensor(x["tokens"], device=self.device)
@@ -293,7 +295,11 @@ class Worker:
             teacher = torch.tensor(x["labels"], device=self.device)
             behavior = torch.tensor(x["behavior"], device=self.device)
             terms.append(self.algorithm.loss_sum(TokenBatch(lp, behavior, teacher, x, old_logp=old)))
-            max_error = max(max_error, (lp.detach()-behavior).abs().max().item())
+            error = (lp.detach() - behavior).abs()
+            if collect_errors:
+                errors.append(error)
+            else:
+                max_error = max(max_error, error.max().item())
         loss = torch.stack(terms).sum()
         loss.backward()
         count = sum(len(x["tokens"]) for x in items)
@@ -306,7 +312,12 @@ class Worker:
                 master.grad.add_(grad)
             param.grad = None
         self.grad_tokens += count
-        return dict(tokens=count, loss_sum=loss.item(), max_logp_error=max_error)
+        result = dict(tokens=count, loss_sum=loss.item(), max_logp_error=max_error)
+        if collect_errors:
+            observed = torch.cat(errors)
+            result["max_logp_error"] = observed.amax().item()
+            result["logp_error_histogram"] = count_logp_errors(observed)
+        return result
 
     def commit(self, p):
         n = p["tokens"]

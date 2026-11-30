@@ -2,6 +2,10 @@
 /runs/
 /tests/*
 !/tests/test_simulation.py
+!/tests/test_controller_contracts.py
+!/tests/test_objectives.py
+!/tests/test_sglang_context.py
+!/tests/test_training_resources.py
 /RESULTS.md
 /tools/check_*.py
 /tools/measure_tp_*.py

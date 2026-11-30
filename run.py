@@ -9,11 +9,21 @@ from .trainer import fit
 ROOT = Path(__file__).resolve().parent
 
 
+def teacher_checkpoint(value):
+    route, sep, path = value.partition("=")
+    if not sep or not route.strip() or not path.strip():
+        raise argparse.ArgumentTypeError("expected ROUTE=CHECKPOINT")
+    return route, path
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, default=ROOT/"configs/sglang-fsdp2-h20.json")
     parser.add_argument("--data", type=Path, default=ROOT/"data/native-smoke.jsonl")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--student", metavar="CHECKPOINT", help="local student checkpoint")
+    parser.add_argument("--teacher", action="append", type=teacher_checkpoint, metavar="ROUTE=CHECKPOINT",
+                        help="set a local teacher checkpoint for a route; repeat for multiple routes")
     parser.add_argument("--check-layout", action="store_true", help="print the planned multi-node reservation offline and exit")
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--algorithm", help="built-in objective name or package.module:Class")
@@ -39,6 +49,13 @@ def main():
     parser.add_argument("--resume-version", type=int, default=0)
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
+    if args.student is not None:
+        config["student"] = args.student
+    if args.teacher:
+        teachers = dict(args.teacher)
+        if len(teachers) != len(args.teacher):
+            parser.error("--teacher can be specified only once per route")
+        config["teachers"] = dict(config.get("teachers", {}), **teachers)
     if args.simulate and args.policy is None and "sim_policy" in config:
         config["policy"] = config["sim_policy"]
     if args.rollout_tp_profile:

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .protocol import Action, Costs, Group, validate_batch_receipt
 from .base import PlanningState, SchedulingPolicy
+from ..algorithms.logp_error import LOGP_ERROR_BINS, sum_logp_error_histograms
 from ..backends.base import Executor
 
 
@@ -41,6 +42,8 @@ class Controller:
         self.tp_pair = None
         self.tp_prefix_tokens = 0
         self.round_loss_sum = 0.
+        self.round_max_logp_error = None
+        self.round_logp_error_histogram = None
         self.decision_id = 0
 
     def target_role(self, g):
@@ -148,15 +151,19 @@ class Controller:
                 raise RuntimeError("TP handoff conflicts with a pending request migration")
             if a.kind == "tp_expand":
                 live = [row for row in self.rows.values() if row.owner in a.devices and not row.finish]
-                allow_trainer = getattr(model,"borrow_trainer",False)
+                allow_trainer = getattr(model, "borrow_trainer", False)
                 resizing = any(g.busy and g.busy.kind in ("tp_expand", "tp_shrink") for g in self.groups)
-                if (self.tp_pair or resizing or len(live) != 1 or live[0].owner != a.gpu or not live[0].tokens
-                        or [x["rid"] for x in a.payload["items"]] != [live[0].rid]
-                        or self.groups[a.gpu].role != "rollout" or (not allow_trainer and
-                        (a.peer in self.training_groups or a.peer in (self.trainer,self.required_trainer)))
-                        or (self.groups[a.peer].role not in {"rollout","standby",*self.cfg["teachers"]}
-                            and not (allow_trainer and self.groups[a.peer].role == "train"))
-                        or any(self.groups[i].version != self.version for i in a.devices)):
+                owned_tail = (not self.tp_pair and not resizing and len(live) == 1
+                              and live[0].owner == a.gpu and live[0].tokens
+                              and [x["rid"] for x in a.payload["items"]] == [live[0].rid])
+                donor_roles = {"rollout", "standby", *self.cfg["teachers"]}
+                if allow_trainer:
+                    donor_roles.add("train")
+                donor_trains = a.peer in self.training_groups or a.peer in (self.trainer, self.required_trainer)
+                current_images = all(self.groups[i].version == self.version for i in a.devices)
+                if (not owned_tail or self.groups[a.gpu].role != "rollout"
+                        or self.groups[a.peer].role not in donor_roles or (donor_trains and not allow_trainer)
+                        or not current_images):
                     raise RuntimeError("TP expansion requires a single owned rollout on the pair and a free donor")
             elif self.tp_pair != a.devices:
                 raise RuntimeError("operation does not own the wide TP layout")
@@ -166,11 +173,13 @@ class Controller:
             raise RuntimeError("wide TP layout must be released before reassigning either group")
         if a.kind == "prepare_teacher":
             g, role = self.groups[a.gpu], a.payload["teacher"]
+            reserved = (a.gpu in self.training_groups or a.gpu in self.next_work
+                        or a.gpu in self.holds or a.gpu in self.holds.values())
+            phase_barriers = self.cfg.get("phase_barriers")
+            rollout_pending = any(not row.finish and (row.owner == a.gpu or phase_barriers)
+                                  for row in self.rows.values())
             if (role not in self.cfg["teachers"] or a.peer is not None or g.busy or g.role == role
-                    or a.gpu in self.training_groups or a.gpu in self.next_work
-                    or a.gpu in self.holds or a.gpu in self.holds.values()
-                    or any(r.owner == a.gpu and not r.finish for r in self.rows.values())
-                    or (self.cfg.get("phase_barriers") and any(not r.finish for r in self.rows.values()))):
+                    or reserved or rollout_pending):
                 raise RuntimeError("teacher preparation requires a free drained group")
             self.submit(Action("switch", a.gpu, a.version, {"role": role}))
             return
@@ -262,6 +271,15 @@ class Controller:
             raise RuntimeError("invalid worker action duration")
         if a.kind in ("score", "decode"):
             validate_batch_receipt(a, value)
+        items = a.payload.get("items", [])
+        if a.kind == "train":
+            expected = sum(len(x["tokens"]) for x in items)
+            if expected != value["tokens"] or not math.isfinite(value["loss_sum"]):
+                raise RuntimeError("invalid training receipt")
+            counts = value.get("logp_error_histogram")
+            if counts is not None and (len(counts) != len(LOGP_ERROR_BINS) + 1
+                    or any(type(n) is not int or n < 0 for n in counts) or sum(counts) != expected):
+                raise RuntimeError("rollout logp error histogram disagrees with training receipt")
         if a.kind == "switch" and value["new"] != a.payload["role"]:
             raise RuntimeError("worker acknowledged a different role")
         observe = getattr(getattr(self.backend,"tail_tp",None),"observe",None)
@@ -284,7 +302,6 @@ class Controller:
         for rid in value.get("evicted", []):
             if rid in self.rows:
                 self.rows[rid].kv.pop(g.gpu, None)
-        items = a.payload.get("items", [])
         if a.kind in ("tp_expand", "tp_shrink"):
             self.tp_pair = a.devices if a.kind == "tp_expand" and value.get("accepted",True) else None
             self.tp_prefix_tokens = value["kv_context_tokens"] if self.tp_pair else 0
@@ -398,9 +415,12 @@ class Controller:
                     frozenset(r.rid for r in self.rows.values() if r.owner==i and not r.finish)
                     for i in (a.gpu,a.peer))
         elif a.kind == "train":
-            expected = sum(len(x["tokens"]) for x in items)
-            if expected != value["tokens"] or not math.isfinite(value["loss_sum"]):
-                raise RuntimeError("invalid training receipt")
+            if "max_logp_error" in value:
+                error = value["max_logp_error"]
+                self.round_max_logp_error = max(self.round_max_logp_error or 0., error)
+            if counts is not None:
+                self.round_logp_error_histogram = (list(counts) if self.round_logp_error_histogram is None else
+                    sum_logp_error_histograms((self.round_logp_error_histogram, counts)))
             self.round_loss_sum += value["loss_sum"]
             self.group_tokens[g.gpu] += expected
             for x in items:
@@ -455,6 +475,8 @@ class Controller:
         self.training_groups = set()
         self.group_tokens = [0] * len(self.groups)
         self.round_loss_sum = 0.
+        self.round_max_logp_error = None
+        self.round_logp_error_histogram = None
         self.commit_result = None
         self.decision_id += 1
         self.emit("round_start", samples=len(rows), max_length_ema=self.max_length_ema,

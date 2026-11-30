@@ -1,5 +1,5 @@
 {
-  "description": "Illustrative Qwen2.5-7B sensitivity model. Timing and bandwidth values are assumptions, not H20 measurements.",
+  "description": "Illustrative sensitivity model with 28 attention heads and 4 KV heads. Timing and bandwidth values are assumptions.",
   "attention_heads": 28,
   "kv_heads": 4,
   "roofline_by_tp": {

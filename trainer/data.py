@@ -16,16 +16,29 @@ def validate_sampled_ids(ids, rid, teacher, limits, excluded):
 
 def vocabulary(cfg):
     from transformers import AutoConfig, AutoTokenizer, GenerationConfig
+    from ..workers.model import require_sglang_context
+
+    sglang_context_limit = None
+    if cfg.get("engine") == "sglang_fsdp2":
+        from sglang.srt.utils.hf_transformers_utils import get_context_length
+        sglang_context_limit = get_context_length
+
+    def read_width(path, role):
+        model = AutoConfig.from_pretrained(path, local_files_only=True)
+        if sglang_context_limit is not None:
+            require_sglang_context(cfg, sglang_context_limit(model.get_text_config()), f"{role} checkpoint {path}")
+        return model.vocab_size
+
     tokenizer = AutoTokenizer.from_pretrained(cfg["student"], local_files_only=True)
     student = tokenizer.get_vocab()
     common = set(student.values())
-    widths = []
+    widths = [read_width(cfg["student"], "student")]
     identical_mapping = True
-    for path in [cfg["student"], *cfg["teachers"].values()]:
+    for route, path in cfg["teachers"].items():
+        widths.append(read_width(path, f"teacher {route!r}"))
         other = AutoTokenizer.from_pretrained(path, local_files_only=True).get_vocab()
         identical_mapping = identical_mapping and student == other
         common.intersection_update(i for token, i in student.items() if other.get(token) == i)
-        widths.append(AutoConfig.from_pretrained(path).vocab_size)
     if not common or max(common) >= min(widths):
         raise ValueError("incompatible teacher vocabulary")
     cfg.pop("sampled_id_limits", None)
@@ -38,7 +51,7 @@ def vocabulary(cfg):
         }
     else:
         cfg["excluded_ids"] = sorted(set(range(max(widths))) - common)
-    eos = GenerationConfig.from_pretrained(cfg["student"]).eos_token_id
+    eos = GenerationConfig.from_pretrained(cfg["student"], local_files_only=True).eos_token_id
     cfg["eos_ids"] = [eos] if isinstance(eos, int) else eos
     if not set(cfg["eos_ids"]) <= common:
         raise ValueError("EOS missing from shared vocabulary")

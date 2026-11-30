@@ -43,19 +43,18 @@ The repository is designed for both researchers and coding agents. Give an agent
 
 ## Get started on GPUs
 
-The smallest bundled training recipe uses four visible GPUs, eight example prompts, two teachers and two rounds. It requires Linux, CUDA, compatible GPU dependencies, and these checkpoints under `models/` or `DYNAMOPD_MODEL_ROOT`: `Qwen2.5-0.5B-Instruct`, `Qwen2.5-0.5B`, and `Qwen2.5-Math-1.5B-Instruct`. [Configuration](configs/minimal-4gpu.json) · [Example data](data/native-smoke.jsonl) · [Dependencies](pyproject.toml)
+The four-GPU template runs eight example prompts through two teacher routes over two rounds. Install the GPU dependencies on Linux with CUDA, then supply local checkpoints for the student and the `math` and `general` routes. Choose checkpoints with compatible token IDs and enough context for the prompt and response limits. [Configuration](configs/minimal-4gpu.json) · [Example data](data/native-smoke.jsonl) · [Dependencies](pyproject.toml)
 
 ```bash
 python -m pip install -e '.[gpu]'
-export DYNAMOPD_MODEL_ROOT="${DYNAMOPD_MODEL_ROOT:-$PWD/models}"
-for model in Qwen2.5-0.5B-Instruct Qwen2.5-0.5B Qwen2.5-Math-1.5B-Instruct; do
-  hf download "Qwen/$model" --local-dir "$DYNAMOPD_MODEL_ROOT/$model"
-done
-RUN_DIR=runs/first-four bash examples/minimal.sh
+RUN_DIR=runs/first-four bash examples/minimal.sh \
+  --student /path/to/student \
+  --teacher math=/path/to/math-teacher \
+  --teacher general=/path/to/general-teacher
 python -m DynaMOPD.tools.audit runs/first-four
 ```
 
-Skip the downloads if the checkpoints already exist. `examples/minimal.sh` accepts additional CLI arguments. A successful two-round run writes `metrics.jsonl`, `events.jsonl`, and `gpu-timeline.html` under its output directory. The trace's `rollout_barrier` events mark publication of each updated student version. Check model context limits against both prompt and response settings before using a new recipe. See [training and inference](docs/runtime.md) for checkpoints, resuming, monitoring and evaluation.
+`examples/minimal.sh` accepts additional CLI arguments. A successful two-round run writes `metrics.jsonl`, `events.jsonl`, and `gpu-timeline.html` under its output directory. The trace's `rollout_barrier` events mark publication of each updated student version. See [training and inference](docs/runtime.md) for checkpoints, resuming, monitoring and evaluation.
 
 ## How a round works
 
@@ -88,7 +87,7 @@ Agent contributors should read [AGENTS.md](AGENTS.md) first. It maps the code, n
 
 ## Validation scope
 
-The local backend has run two- and three-teacher jobs on 8×H20. An end-to-end GPU run of the four-GPU example is not yet recorded here. The 32- and 64-GPU Ray layouts have passed offline placement checks, without a published multi-node throughput measurement. Treat the larger recipes as starting points and verify their model context lengths, memory budgets, and engine behavior on the target hardware. For a design walkthrough with source links, run `python tools/design_walkthrough.py` and open `runs/system-design.html`.
+Earlier local runs used two or three teachers on 8×H20. The model-neutral templates require validation with the checkpoints chosen for each job. The 32- and 64-GPU Ray layouts passed offline placement checks. For a design walkthrough with source links, run `python tools/design_walkthrough.py` and open `runs/system-design.html`.
 
 ## License and acknowledgments
 

@@ -35,24 +35,27 @@ def training_waves(entries, cfg, length, limit=None, *, forecast=False):
     while offset < len(entries):
         block = entries[offset:offset + limit]
         widths = [max(1, length(row) - 1) for row in block]
-        plan = assign(widths)
-        if plan is None:
-            if widths[0] > rank_budget:
-                if not forecast:
-                    raise ValueError(f"one training sample needs {widths[0]} input tokens on one rank, "
-                                     f"exceeding the per-rank train budget of {rank_budget}")
-                block = block[:1]
-                plan = ([[0]] + [[] for _ in range(world - 1)], [widths[0]] + [0] * (world - 1))
-            else:
-                lo, hi = 1, len(block)
+        # Keep input order. If a later sample cannot fit by itself, emit the
+        # eligible prefix before considering that sample in the next wave.
+        stop = next((i for i, width in enumerate(widths) if width > rank_budget), len(widths))
+        if stop == 0:
+            if not forecast:
+                raise ValueError(f"one training sample needs {widths[0]} input tokens on one rank, "
+                                 f"exceeding the per-rank train budget of {rank_budget}")
+            stop = 1
+            plan = ([[0]] + [[] for _ in range(world - 1)], [widths[0]] + [0] * (world - 1))
+        else:
+            plan = assign(widths[:stop])
+            if plan is None:
+                lo, hi = 1, stop
                 while lo + 1 < hi:
                     mid = (lo + hi) // 2
                     if assign(widths[:mid]) is None:
                         hi = mid
                     else:
                         lo = mid
-                block = block[:lo]
+                stop = lo
                 plan = assign(widths[:lo])
         parts, loads = plan
-        yield block, parts, loads
-        offset += len(block)
+        yield block[:stop], parts, loads
+        offset += stop

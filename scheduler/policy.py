@@ -217,6 +217,9 @@ class AdaptivePolicy:
             candidates = []
             service_backlog = sum(len(r.tokens)-len(r.labels) for r in waiting())
             ready_count = sum(r.ready for r in s.rows.values())
+            width = cfg.get("group_size", 1)
+            lanes = width // cfg.get("inference_tp_size", width)
+            rank_kv_bytes = cfg.get("kv_bytes_per_token_per_rank")
             for src in sparse:
                 for dst in sparse:
                     if src == dst or len(active[src.gpu])+len(active[dst.gpu]) > cfg["decode_batch"]:
@@ -229,7 +232,14 @@ class AdaptivePolicy:
                         continue
                     items = active[src.gpu]
                     context = sum(len(r.prompt)+len(r.tokens) for r in items)
-                    if dst.free_bytes < cfg["memory_margin"] + 3*cfg["kv_bytes_per_token"]*context:
+                    if rank_kv_bytes is None:
+                        kv_bytes = cfg["kv_bytes_per_token"] * context
+                    else:
+                        lane_contexts = [0] * lanes
+                        for r in items:
+                            lane_contexts[r.seed // len(s.groups) % lanes] += len(r.prompt) + len(r.tokens)
+                        kv_bytes = rank_kv_bytes * max(lane_contexts)
+                    if dst.free_bytes < cfg["memory_margin"] + 3*kv_bytes:
                         continue
                     remaining = max(s.remaining(r) for r in items)
                     saved = remaining*s.cost.get("decode_step")

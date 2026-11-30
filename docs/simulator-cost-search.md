@@ -56,11 +56,11 @@ Run the following commands from the repository root after installing DynaMOPD. R
 ```bash
 trace="${TRACE_DIR:?set TRACE_DIR to the recorded training output}"
 python -m DynaMOPD.tools.worker_costs "$trace" \
-  --fit 0 1 --holdout 2 --config-out runs/teacher14b-worker-profile.json
+  --fit 0 1 --holdout 2 --config-out runs/fitted-worker-profile.json
 python -m DynaMOPD.run --simulate --rounds 4 \
-  --config runs/teacher14b-worker-profile.json --replay "$trace" \
-  --policy cost_search --out runs/teacher14b-cost-search
-python -m DynaMOPD.tools.audit runs/teacher14b-cost-search
+  --config runs/fitted-worker-profile.json --replay "$trace" \
+  --policy cost_search --out runs/replay-cost-search
+python -m DynaMOPD.tools.audit runs/replay-cost-search
 ```
 
 ## Activating heterogeneous teachers on a GPU group

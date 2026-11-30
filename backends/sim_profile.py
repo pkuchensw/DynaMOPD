@@ -7,13 +7,16 @@ from ..scheduler.batching import training_waves
 def engine_classes(cfg):
     if cfg.get("sim_engine_classes"):
         return cfg["sim_engine_classes"]
-    paths = dict(rollout=cfg["student"], **cfg["teachers"])
+    paths = dict(rollout=cfg.get("student"), **cfg["teachers"])
+    classes = {role: path if path else ("unconfigured", role) for role, path in paths.items()}
     if cfg.get("inference_layout") != "single":
-        return paths
-    from ..workers.model import inference_signature
-    limit = cfg["max_prompt"] + cfg["max_new_tokens"] + 1
-    return {role: inference_signature(path, limit, cfg.get("qwen2_dynamic_rope", False))
-            if (Path(path) / "config.json").is_file() else path for role, path in paths.items()}
+        return classes
+    from ..workers.model import inference_signature, sglang_context_length
+    limit = sglang_context_length(cfg)
+    for role, path in paths.items():
+        if path and (Path(path) / "config.json").is_file():
+            classes[role] = inference_signature(path, limit, cfg.get("qwen2_dynamic_rope", False))
+    return classes
 
 
 def decode_roofline(cfg):

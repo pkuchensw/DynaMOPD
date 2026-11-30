@@ -7,11 +7,12 @@ from pathlib import Path
 import time
 from tempfile import TemporaryDirectory
 
+from ..algorithms.logp_error import sum_logp_error_histograms
 from ..backends.inference_replicas import InferenceReplicas
 from ..backends.sglang_engine import Inference, Server
 from ..backends.teacher_pool import TeacherRanks
 from ..cluster.topology import warm_teacher_routes
-from .model import inference_signature
+from .model import inference_signature, require_sglang_context, sglang_context_length
 
 
 def shard_boot(cfg, gpu, rank, world, init, child, gpu_gate=None):
@@ -61,7 +62,7 @@ class GroupWorker:
     def engine_aliases(self):
         paths = dict(rollout=self.cfg["student"], **self.cfg["teachers"])
         if self.single_engine:
-            limit = self.cfg["max_prompt"] + self.cfg["max_new_tokens"] + 1
+            limit = sglang_context_length(self.cfg)
             signatures = {name: inference_signature(self.cfg["staged"][path], limit,
                                                     self.cfg.get("qwen2_dynamic_rope", False))
                           for name, path in paths.items()}
@@ -115,6 +116,7 @@ class GroupWorker:
                     warm_teacher_routes(self.cfg, self.index))
                 for role in sorted(routes):
                     report = self.teacher_ranks.activate(role, calibrate_memory=True)
+                    self.check_teacher_context(role, report)
                     released = self.teacher_ranks.release()
                     self.teacher_preflight.append(dict(group=self.index, teacher=role,
                         load_format=report["teacher_load_format"], load_s=report["teacher_rank_load_s"],
@@ -137,6 +139,10 @@ class GroupWorker:
         if width == len(self.devices):
             return Server(self.cfg, self.devices, "rollout", path, "v0")
         return InferenceReplicas(self.cfg, self.devices, width, "rollout", path, "v0")
+
+    def check_teacher_context(self, role, receipt):
+        require_sglang_context(self.cfg, min(receipt["teacher_kv_capacity"]),
+                               f"SGLang teacher {role!r} KV pool on group {self.index}")
 
     def set_role_rope(self, role, force=False):
         if self.cfg.get("qwen2_dynamic_rope", False):
@@ -330,6 +336,7 @@ class GroupWorker:
                     stats.update(trainer_state_device="cpu", teacher_admitted_with_trainer=False,
                                  reused_host_optimizer_bytes=sum(r.get("reused_host_optimizer_bytes", 0) for r in receipts))
                     receipt = self.teacher_ranks.activate(role, calibrate_memory=True)
+                self.check_teacher_context(role, receipt)
                 stats.update(receipt)
             stats["engine_weight_version"] = self.teacher_ranks.role
         else:
@@ -392,10 +399,13 @@ class GroupWorker:
                 raise RuntimeError(f"stale or misrouted trajectory {item['rid']}")
         if op == "train":
             stats = self.collective(op,p,version)
-            return dict(tokens=sum(x["tokens"] for x in stats), loss_sum=sum(x["loss_sum"] for x in stats),
-                        max_logp_error=max(x["max_logp_error"] for x in stats), rank_tokens=[x["tokens"] for x in stats],
-                        rank_input_tokens=[x["input_tokens_per_microbatch"] for x in stats],
-                        rank_samples=[x["samples_per_microbatch"] for x in stats])
+            result = dict(tokens=sum(x["tokens"] for x in stats), loss_sum=sum(x["loss_sum"] for x in stats),
+                          max_logp_error=max(x["max_logp_error"] for x in stats), rank_tokens=[x["tokens"] for x in stats],
+                          rank_input_tokens=[x["input_tokens_per_microbatch"] for x in stats],
+                          rank_samples=[x["samples_per_microbatch"] for x in stats])
+            if self.cfg.get("logp_error_histogram", False):
+                result["logp_error_histogram"] = sum_logp_error_histograms(x["logp_error_histogram"] for x in stats)
+            return result
         if op == "commit":
             return self.collective(op,p,version)[0]
         if op == "export":

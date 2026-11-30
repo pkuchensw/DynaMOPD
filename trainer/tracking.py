@@ -34,9 +34,10 @@ class RunLog:
         self.metrics.write(json.dumps(dict(step=step, **values), allow_nan=False) + "\n")
         self.note(f"round {step} committed: {values['tokens']} effective tokens, "
                   f"{values['round_s']:.3f} s, {values['effective_tokens_per_s']:.1f} token/s")
+        scalar_metrics = {key: value for key, value in values.items() if key != "logp_error_histogram"}
         for name, run in list(self.clients.items()):
             try:
-                run.log(values, step=step)
+                run.log(scalar_metrics, step=step)
             except Exception as exc:
                 self.note(f"{name} logging failed: {exc}")
                 logger.warning("%s logging failed: %s", name, exc)

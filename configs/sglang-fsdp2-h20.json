@@ -9,10 +9,10 @@
   "policy": "cost_search",
   "cluster": {"transport": "local"},
   "model_root": "models",
-  "student": "Qwen2.5-7B-Instruct",
+  "student": null,
   "teachers": {
-    "math": "Qwen2.5-Math-7B",
-    "general": "Qwen2.5-7B"
+    "math": null,
+    "general": null
   },
   "groups": 4,
   "rounds": 2,
